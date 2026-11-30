@@ -9,13 +9,15 @@
 #     (also --sys-size 8G, --data-size rest, --no-nvram, --no-grub, --boot-first: see tools/install_dualboot.sh --help)
 #   ./build.sh -y                  don't ask before downloading (uses standard if not specified)
 #   ./build.sh --dry-run           show what would be downloaded and built, change nothing
+#   GBOS_SENSOR_BUILD_INPUTS=... GBOS_SENSOR_BUILD_CLANG=... ./build.sh  (default: build/sensor-hal-inputs/INPUTS if present)
+#                                  also build the experimental Latitude 7320 Sensors sub-HAL
 #
 # What it does (each step is skipped when its result already exists, so re-running is cheap and resumable):
 #   1. Google's OS: downloads Google's public Googlebook recovery image (7.7 GB) and extracts only the six partitions
 #      gbOS86 needs (about 8 GB, streamed, so the 19 GB disk image inside is never written to disk).
 #   2. busybox (Debian busybox-static, ~1 MB) via docker.
-#   3. Kernel modules (14 MB), firmware (70 MB) and the SwiftShader software Vulkan driver (AMD GPUs; 6 MB) built from this
-#      repo's sources, from the GitHub release.
+#   3. Kernel modules (14 MB), firmware (70 MB), the SwiftShader software Vulkan driver (AMD GPUs; 6 MB) and, once released,
+#      the RADV AMD GPU Vulkan driver, built from this repo's sources, from the GitHub release.
 #   4. Assembles the flashable image with tools/make_gbos86_image.sh (the kernel, patched libraries and installer
 #      tools are already in this repository); the kernel is signed for Secure Boot with your own key (README "Secure Boot").
 # Needs: macOS or Linux, docker (running), python3, curl, tar, xz, ~35 GB free disk.
@@ -176,6 +178,11 @@ KSUD=ksud-x86_64-linux-android;                             KSUD_SHA=5324a1e8f2f
 # laptops without an Intel GPU (AMD, NVIDIA) or on older Intel laptops (Gen <= 8 Broadwell/Haswell) lacking hardware Vulkan in Google's image.
 REL_SWR=https://github.com/linuxkid473/gbos-x86/releases/download/v38
 SWR=gbos86-swr-r1.tar.xz;                                  SWR_SHA=7faaa84e3453523ae80d3792983e13d88324e6ce66367a93260e53541147f66a
+# RADV, Mesa's AMD Vulkan driver as an Android Vulkan HAL (tools/radv-android/build.sh, packed by tools/package_radv.sh): with
+# usb/patched/vulkan.radv.so on the stick, hook.sh renders on the AMD GPU instead of SwiftShader (GPU_VULKAN=auto in gbos.cfg).
+# Empty RADV_SHA = not released yet, so nothing is fetched. GBOS_RADV=0 ./build.sh does not fetch it (AMD laptops then use SwiftShader).
+REL_RADV=https://github.com/linuxkid473/gbos-x86/releases/download/v41
+RADV=gbos86-radv-r1.tar.xz;                                RADV_SHA=
 # The Google build comes from lapis/BUILD (one place to change when moving to a new build: see porting.md)
 . lapis/BUILD; GOOGLE=$URL
 PARTS="system_a vendor_a product_a system_ext_a system_dlkm_a vendor_dlkm_a"
@@ -194,6 +201,7 @@ have_mods() {
   }
 }
 have_swr() { [ -f usb/patched/vulkan.swiftshader.so ]; }
+want_radv() { [ -n "$RADV_SHA" ] && [ "${GBOS_RADV:-1}" != 0 ] && [ ! -f usb/patched/vulkan.radv.so ]; }
 have_ksu() { [ -f usb/ksu/manager.apk ] && [ -f usb/ksu/ksud ]; }
 have_parts() {
   [ -f build/super.img ] && [ -f build/super.layout ] && return 0
@@ -217,10 +225,31 @@ have_parts || NEED="$NEED\n  - Google's recovery image: $GOOGLE (7.7 GB, from dl
 have_mods || NEED="$NEED\n  - $MODS (14 MB, from this project's GitHub release)"
 [ -f usb/firmware/rtl_nic/rtl8168h-2.fw ] || NEED="$NEED\n  - $FW (70 MB, from this project's GitHub release)"
 have_swr || NEED="$NEED\n  - $SWR (software GPU driver for AMD graphics, 6 MB, from this project's GitHub release)"
+want_radv && NEED="$NEED\n  - $RADV (AMD GPU Vulkan driver RADV, from this project's GitHub release; GBOS_RADV=0 to skip)"
 have_ksu || NEED="$NEED\n  - $KSU_APK + $KSUD (19 MB, from the KernelSU release on GitHub)"
 if [ -z "$NEED" ]; then say "everything is already downloaded"; else
   printf 'This will download:%b\n' "$NEED"
 fi
+# Latitude 7320 sensor sub-HAL (accelerometer, gyroscope, light sensor: auto-rotation and adaptive brightness).
+# Its prepared inputs (NDK sysroot, VNDK/multi-HAL headers, vendor libs; HANDOFF 2026-11-17) stay in the ignored
+# build/sensor-hal-inputs/; they are used by default when present. GBOS_SENSOR_BUILD_INPUTS= (empty) skips it.
+if [ -z "${GBOS_SENSOR_BUILD_INPUTS+set}" ] && [ -d build/sensor-hal-inputs/INPUTS/ndk ]; then
+  GBOS_SENSOR_BUILD_INPUTS=$PWD/build/sensor-hal-inputs/INPUTS
+fi
+if [ -n "${GBOS_SENSOR_BUILD_INPUTS:-}" ]; then
+  echo "Experimental Sensors sub-HAL: will build; boot hook selects it only on the exact Latitude 7320 DMI."
+else
+  echo "Experimental Sensors sub-HAL: not included (set GBOS_SENSOR_BUILD_INPUTS to the prepared compact build inputs)."
+fi
+echo "Goodix fingerprint HAL: will build from the local Android image if the kernel build setup is there (else left out with a warning), enabled only for USB 27c6:6384 (set FINGERPRINT=0 to opt out at boot)."
+# Latitude 7320 cameras (IPU6 bridge, DMI-gated, so other laptops are unaffected): on in images built here.
+# usb/gbos.cfg keeps CAMERA_BRIDGE=0; GBOS_IPU6_CAMERA_BRIDGE=0 ./build.sh builds without it. Left unset, a kernel/module/firmware
+# payload that lacks the IPU6 parts (release modules r5, firmware r4) only turns them off with a warning; =1 makes it an error.
+CAMERA_EXPLICIT=${GBOS_IPU6_CAMERA_BRIDGE:+1}
+GBOS_IPU6_CAMERA_BRIDGE=${GBOS_IPU6_CAMERA_BRIDGE:-1}
+if [ "$GBOS_IPU6_CAMERA_BRIDGE" = 1 ]; then
+  echo "Latitude 7320 cameras: on (GBOS_IPU6_CAMERA_BRIDGE=0 to leave them off); calibration $( [ -d usb/camera ] && echo "from usb/camera/" || echo "missing (generic colour; copy gbos/camera/ from a working stick into usb/camera/)")."
+else echo "Latitude 7320 cameras: off (GBOS_IPU6_CAMERA_BRIDGE=0)."; fi
 
 FREE_KB=$(df -k . | awk 'NR==2{print $4}'); [ "$FREE_KB" -gt 36000000 ] || printf '\nWARNING: only %d GB free here; about 35 GB are needed.\n' $((FREE_KB / 1000000))
 [ $DRY = 1 ] && { echo "(dry run: nothing changed)"; exit 0; }
@@ -250,11 +279,23 @@ else say "3/4 kernel modules: present"; fi
 if [ ! -f usb/firmware/rtl_nic/rtl8168h-2.fw ]; then
   fetch "$REL_FW/$FW" "build/dl/$FW" "$FW_SHA"; tar -xJf "build/dl/$FW" -C usb
 else say "    firmware: present"; fi
+# Meteor Lake and newer (SOF ACE) load the HDA-generic topology from intel/sof-ace-tplg. Firmware r4 is older than the copy
+# tools/fetch_firmware.sh makes there (issue 17), so without this the card never appears ("SOF firmware and/or topology file
+# not found", Samsung Galaxy Book4 Pro, issue 80). The files are the same as in sof-ipc4-tplg; FAT has no symlinks.
+if [ -d usb/firmware/intel/sof-ipc4-tplg ] && [ ! -f usb/firmware/intel/sof-ace-tplg/sof-hda-generic-2ch.tplg ]; then
+  mkdir -p usb/firmware/intel/sof-ace-tplg && cp usb/firmware/intel/sof-ipc4-tplg/sof-hda-generic*.tplg usb/firmware/intel/sof-ace-tplg/ \
+    && say "    firmware: SOF HDA-generic topologies copied to intel/sof-ace-tplg (Meteor Lake and newer)"
+fi
 if ! have_swr; then
   # Only AMD laptops need it: a failed download is a warning, not the end of the build (Intel images are complete without it).
   if ( fetch "$REL_SWR/$SWR" "build/dl/$SWR" "$SWR_SHA" ) && tar -xJf "build/dl/$SWR" -C usb; then :
   else printf '\nWARNING: no software GPU driver in this image; it will not render on AMD graphics (Intel laptops are unaffected).\n'; fi
 else say "    software GPU driver (SwiftShader): present"; fi
+if want_radv; then
+  # Only AMD laptops use it, and SwiftShader stays on the stick as the fallback: a failed download is a warning.
+  if ( fetch "$REL_RADV/$RADV" "build/dl/$RADV" "$RADV_SHA" ) && tar -xJf "build/dl/$RADV" -C usb && [ -f usb/patched/vulkan.radv.so ]; then :
+  else rm -f usb/patched/vulkan.radv.so; printf '\nWARNING: no RADV in this image; AMD graphics will render on the CPU (SwiftShader).\n'; fi
+elif [ -f usb/patched/vulkan.radv.so ]; then say "    AMD GPU driver (RADV): present"; fi
 if ! have_ksu; then
   # KernelSU's userspace: the manager app (the kernel only accepts the official signature) and the daemon.
   mkdir -p usb/ksu
@@ -263,6 +304,41 @@ if ! have_ksu; then
   chmod 755 usb/ksu/ksud
 else say "    KernelSU manager + ksud: present"; fi
 
+# Latitude 7320 cameras: check the payload only now, after step 3/4 put the module tree and firmware in usb/ (a fresh clone has
+# neither before; issue 65). The release modules (r5) and firmware (r4) have no IPU6 driver or ipu6_fw.bin, so without a kernel
+# built here (kernel/build_kernel.sh) and tools/fetch_firmware.sh the bridge cannot work: left unset, it is then turned off.
+if [ "$GBOS_IPU6_CAMERA_BRIDGE" = 1 ]; then
+  say "Latitude 7320 cameras: checking the kernel, modules and firmware"
+  if (
+    CAMERA_CONFIG=$(mktemp)
+    trap 'rm -f "$CAMERA_CONFIG"' EXIT HUP INT TERM
+    python3 tools/extract_ikconfig.py usb/out/BOOTX64.EFI > "$CAMERA_CONFIG" ||
+      die "could not extract the current kernel config; rebuild it with kernel/build_kernel.sh"
+    sh tools/check_camera_payload.sh "$CAMERA_CONFIG" "$KREL" usb
+  ); then :
+  elif [ -n "$CAMERA_EXPLICIT" ]; then
+    die "GBOS_IPU6_CAMERA_BRIDGE=1, but the camera payload is incomplete (see above)"
+  else
+    printf '\nWARNING: Latitude 7320 cameras left out of this image (payload incomplete, see above; other laptops are unaffected).\n'
+    GBOS_IPU6_CAMERA_BRIDGE=0
+  fi
+fi
+
+SENSOR_PAYLOAD=
+if [ -n "${GBOS_SENSOR_BUILD_INPUTS:-}" ]; then
+  say "Building experimental Latitude 7320 Sensors sub-HAL"
+  SENSOR_PAYLOAD="$PWD/build/sensor-experimental/android.hardware.sensors@2.1-trogdor-subhal.so"
+  sh sensors/trogdor/image_payload.sh build-docker "$GBOS_SENSOR_BUILD_INPUTS" "$SENSOR_PAYLOAD" "${GBOS_SENSOR_BUILD_CLANG:-}"
+fi
+
+say "Building Goodix 27c6:6384 fingerprint HAL"
+# It needs the kernel build setup (docker images gbos-erofs and gbos-kbuild, volume gbos-ksrc with clang), which an image build from
+# the release kernel does not have (issue 65). Without it the image just has no gbos_fp (make_gbos86_image.sh copies it only if
+# present), which only matters on laptops with the USB reader 27c6:6384.
+if ! sh fingerprint/build_image.sh lapis/parts; then
+  printf '\nWARNING: no Goodix fingerprint HAL in this image (needs the kernel build setup, see above); only USB reader 27c6:6384 is affected.\n'
+fi
+
 if [ "$BUILD_TYPE" = "dualboot" ]; then
   [ -n "$TARGET_DISK" ] || die "Target disk required for dualboot. Pass --target /dev/sdX"
   say "4/4 installing gbOS86 in dual-boot mode onto $TARGET_DISK"
@@ -270,14 +346,14 @@ if [ "$BUILD_TYPE" = "dualboot" ]; then
   [ "$AUTO_TAILOR" = 1 ] && EXTRA_FLAGS="$EXTRA_FLAGS --auto"
   [ "$(uname -s)" = Linux ] || die "--dualboot partitions a disk with Linux tools (sgdisk, lsblk): run it from Linux"
   case "$DATA_GB" in *[!0-9]*) DATA_ARG=$DATA_GB;; *) DATA_ARG=${DATA_GB}G;; esac   # "rest" = the rest of the free space
-  # sudo drops the environment: SECURE_BOOT=0 and GBOS_SB_KEYS (README "Secure Boot") are passed on explicitly
+  # sudo drops the environment: SECURE_BOOT=0, GBOS_SB_KEYS (README "Secure Boot") and the camera/sensor settings are passed on explicitly
   sudo env SECURE_BOOT="${SECURE_BOOT:-1}" ${GBOS_SB_KEYS:+GBOS_SB_KEYS="$GBOS_SB_KEYS"} \
-    sh tools/install_dualboot.sh --target "$TARGET_DISK" --data-size "$DATA_ARG" $EXTRA_FLAGS
+    GBOS_IPU6_CAMERA_BRIDGE="$GBOS_IPU6_CAMERA_BRIDGE" GBOS_SENSOR_PAYLOAD="$SENSOR_PAYLOAD" sh tools/install_dualboot.sh --target "$TARGET_DISK" --data-size "$DATA_ARG" $EXTRA_FLAGS
 else
   say "4/4 building the image ($BUILD_TYPE)"
   MAKE_FLAGS="--type $BUILD_TYPE --data-size $DATA_GB"
   [ "$AUTO_TAILOR" = 1 ] && MAKE_FLAGS="$MAKE_FLAGS --auto"
-  sh tools/make_gbos86_image.sh $MAKE_FLAGS
+  GBOS_IPU6_CAMERA_BRIDGE="$GBOS_IPU6_CAMERA_BRIDGE" GBOS_SENSOR_PAYLOAD="$SENSOR_PAYLOAD" sh tools/make_gbos86_image.sh $MAKE_FLAGS
   echo
   echo "Done. Flash the .img in dist/ to a USB stick or target drive (balenaEtcher, Rufus, or dd), then boot it."
 fi
